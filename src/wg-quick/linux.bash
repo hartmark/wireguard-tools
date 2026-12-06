@@ -23,6 +23,7 @@ POST_UP=( )
 PRE_DOWN=( )
 POST_DOWN=( )
 SAVE_CONFIG=0
+LAZY_ENDPOINTS=0
 CONFIG_FILE=""
 PROGRAM="${0##*/}"
 ARGS=( "$@" )
@@ -67,6 +68,7 @@ parse_options() {
 			PostUp) POST_UP+=( "$unstripped_value" ); continue ;;
 			PostDown) POST_DOWN+=( "$unstripped_value" ); continue ;;
 			SaveConfig) read_bool SAVE_CONFIG "$value"; continue ;;
+			LazyEndpoints) read_bool LAZY_ENDPOINTS "$value"; continue ;;
 			esac
 		fi
 		WG_CONFIG+="$line"$'\n'
@@ -249,7 +251,50 @@ add_default() {
 }
 
 set_config() {
-	cmd wg addconf "$INTERFACE" <(echo "$WG_CONFIG")
+	local line key value stripped config="" peer="" endpoint="" peers=( ) endpoints=( ) i ifindex
+	if [[ $LAZY_ENDPOINTS -eq 0 ]]; then
+		cmd wg addconf "$INTERFACE" <(echo "$WG_CONFIG")
+		return
+	fi
+	shopt -s nocasematch
+	while read -r line; do
+		stripped="${line%%\#*}"
+		key="${stripped%%=*}"; key="${key##*([[:space:]])}"; key="${key%%*([[:space:]])}"
+		value="${stripped#*=}"; value="${value##*([[:space:]])}"; value="${value%%*([[:space:]])}"
+		if [[ $key == "["* ]]; then
+			[[ -z $peer || -z $endpoint ]] || { peers+=( "$peer" ); endpoints+=( "$endpoint" ); }
+			peer="" endpoint=""
+		fi
+		[[ $key == PublicKey ]] && peer="$value"
+		if [[ $key == Endpoint && ! $value =~ ^(\[.*\]|[0-9.]+):[0-9]+$ ]]; then
+			endpoint="$value"
+			continue
+		fi
+		config+="$line"$'\n'
+	done <<<"$WG_CONFIG"
+	[[ -z $peer || -z $endpoint ]] || { peers+=( "$peer" ); endpoints+=( "$endpoint" ); }
+	shopt -u nocasematch
+	cmd wg addconf "$INTERFACE" <(echo "$config")
+	for i in "${!peers[@]}"; do
+		WG_ENDPOINT_RESOLUTION_RETRIES=0 cmd wg set "$INTERFACE" peer "${peers[i]}" endpoint "${endpoints[i]}" && continue
+		echo "[!] Unable to set endpoint \`${endpoints[i]}' yet. Retrying in the background." >&2
+		read -r ifindex < "/sys/class/net/$INTERFACE/ifindex"
+		resolve_endpoint_later "${peers[i]}" "${endpoints[i]}" "$ifindex" </dev/null &>/dev/null &
+	done
+}
+
+resolve_endpoint_later() {
+	local peer="$1" endpoint="$2" ifindex="$3" current delay=1
+	trap - INT TERM EXIT
+	while sleep "$delay"; do
+		read -r current < "/sys/class/net/$INTERFACE/ifindex" && [[ $current == "$ifindex" ]] || return 0
+		[[ $'\n'"$(wg show "$INTERFACE" endpoints)"$'\n' == *$'\n'"$peer"$'\t(none)\n'* ]] || return 0
+		if WG_ENDPOINT_RESOLUTION_RETRIES=0 wg set "$INTERFACE" peer "$peer" endpoint "$endpoint"; then
+			! type -p logger >/dev/null || logger -t "$PROGRAM" -- "$INTERFACE: set endpoint \`$endpoint' for peer $peer"
+			return 0
+		fi
+		delay=$(( delay >= 900 ? 1800 : delay * 2 ))
+	done
 }
 
 save_config() {
@@ -265,6 +310,7 @@ save_config() {
 	[[ -n $MTU && $(ip link show dev "$INTERFACE") =~ mtu\ ([0-9]+) ]] && new_config+="MTU = ${BASH_REMATCH[1]}"$'\n'
 	[[ -n $TABLE ]] && new_config+="Table = $TABLE"$'\n'
 	[[ $SAVE_CONFIG -eq 0 ]] || new_config+=$'SaveConfig = true\n'
+	[[ $LAZY_ENDPOINTS -eq 0 ]] || new_config+=$'LazyEndpoints = true\n'
 	for cmd in "${PRE_UP[@]}"; do
 		new_config+="PreUp = $cmd"$'\n'
 	done
@@ -319,6 +365,9 @@ cmd_usage() {
 	    to configure DNS. The string \`%i' is expanded to INTERFACE.
 	  - SaveConfig: if set to \`true', the configuration is saved from the current
 	    state of the interface upon shutdown.
+	  - LazyEndpoints: if set to \`true', peer endpoints given as hostnames that
+	    cannot be resolved do not cause the interface to fail; resolution is
+	    retried in the background until it succeeds.
 
 	See wg-quick(8) for more info and examples.
 	_EOF

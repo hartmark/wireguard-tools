@@ -102,6 +102,16 @@ the commands are executed in order.
 SaveConfig \(em if set to `true', the configuration is saved from the current state of the
 interface upon shutdown. Any changes made to the configuration file before the
 interface is removed will therefore be overwritten.
+.IP \(bu
+LazyEndpoints \(em if set to `true', a peer's \fIEndpoint\fP that is a hostname, rather than an
+IP address, is not resolved as part of the configuration. Instead, it is set after the
+interface has been configured, and if it cannot be resolved at that time, for example
+because DNS is not yet available at boot or a dynamic DNS record is temporarily missing,
+the interface is brought up anyway with that peer lacking an endpoint, and resolution
+is retried in the background, with an increasing delay of up to 30 minutes between
+attempts, until it succeeds, the peer acquires an endpoint by roaming, or the interface
+is removed. Endpoints are not re-resolved after they have been set; see
+\fIcontrib/reresolve-dns\fP for that. Currently only supported on Linux.
 
 .P
 Recommended \fIINTERFACE\fP names include `wg0' or `wgvpn0' or even `wgmgmtlan0'.
